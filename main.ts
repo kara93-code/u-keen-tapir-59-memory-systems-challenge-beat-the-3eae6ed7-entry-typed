@@ -1,81 +1,94 @@
 // Memory retrieval for the memeval harness (PrecisionMemBench projection).
 // Node.js 22, standard library only. One case in, one ranked list out:
-//   node main.ts                 -> reads the single /input/<id>.in, writes /output/<id>.out
-//   node main.ts <input> <output> -> explicit paths (local testing)
+//   node main.ts                    -> reads the single /input/<id>.in, writes /output/<id>.out
+//   node main.ts <input> <output>   -> explicit paths (local testing)
 //   node main.ts <input> <expected> <output> -> checker-style call; <expected> is ignored.
 //
-// Idea, in three layers. First, the gold rule from the rules: an event can only
-// be evidence when it is the asking user's own, not pinned, not superseded or
-// archived, not resolved, not an open question, not user:universal in scope,
-// and sharing a domain with the query scope (no scope attribute means every
-// scope). Everything failing that is dropped before any ranking, because the
-// traps of this suite are exactly those events: pinned decisions, open
-// questions, universal preferences, superseded tools, other-user beliefs.
-// Second, field-weighted lexical matching against what is left: the canonical
-// name counts most, aliases next, content last, each query term taking its
-// best field only, weighted by in-case IDF so rare words speak louder than
-// words every event shares. Matches are exact, one-edit typos (a single
-// insertion, deletion or adjacent transposition -- never a substitution, so
-// mango is not mongo and k9s is not k8s), or prefix extensions (mongod
-// contains mongo). A trailing "s" plural and a bare prefix are weak matches:
-// they add score but never identify on their own, so "errors" alone is not
-// evidence about error handling and "auth" never matches "authentication".
-// A whole multi-word alias found in the query earns a phrase bonus; one
-// stray word of it earns almost nothing ("chapter" alone is not
-// "chapter 7").
-// Third, a strict empty gate: an answer is returned only when some event
-// earns an identity match (canonical name, one-word alias, phrase, or typo)
-// or a very high lexical score (9.0, far above what scattered weak matches
-// reach). A lone generic content word never suffices, so queries with no
-// evidence -- overviews, open questions, superseded tools, other domains --
-// correctly answer [].
-// One narrow pattern covers cold start: a query asking where the user lives
-// is answered by an event saying the user moved to a place.
+// Design, in four layers. The pass rule is memeval's hit@10 / empty_result_correct,
+// and the gold rule in the rules names exactly which events can ever be evidence,
+// so the first layer is a hard eligibility filter: the asking user's own events
+// only, never pinned, superseded, archived, resolved, open questions, or
+// user:universal scope, and in-scope with the query (an event with no scope
+// attribute is in every scope). Everything failing that is dropped before any
+// ranking, because the suite's traps are exactly those events.
+//
+// The second layer scores what survives, field by field. A query term takes its
+// best field only: canonical name counts most, a one-word alias next, the words
+// of a multi-word alias and the content last, each weighted by in-case IDF so
+// a rare word speaks louder than a word every event shares. A match is exact,
+// a one-edit typo (one insertion, deletion, or adjacent transposition -- never
+// a substitution, so mango is not mongo and k9s is not k8s), a trailing "s"
+// plural, or a prefix extension. Only exact and typo matches identify an event
+// on their own; plurals and prefixes add score but never identify, so "errors"
+// alone is not evidence about error handling. A whole multi-word alias present
+// in the query earns a phrase bonus; one stray word of it earns almost nothing.
+// A narrow cold-start pattern answers "where does the user live" from an event
+// saying the user moved to, relocated to, lives in, or is based in a place --
+// but a bare "what" or "which" question never triggers it, so a passport-number
+// question stays empty.
+//
+// The third layer is admission, and it is deliberately strict about one class:
+// a preference event needs corroboration before it may be admitted on an
+// identity match alone. Identity alone admits it only when the query is a
+// practice question (it asks something, in the broad sense: a question word, a
+// modal, or a first/second-person pronoun), when the query is two tokens or
+// fewer, when the match itself is a typo recall, or when the score clears the
+// high bar. An uncorroborated preference that merely names the thing is a
+// distractor in this suite, not evidence. Every other event is admitted on an
+// identity match, a high score, or a cold-start hit.
+//
+// The fourth layer widens the answer only from admitted evidence, never from
+// raw scores. A query that matches a superseded event also admits the eligible
+// event at the end of its superseded_by chain; an admitted event also admits
+// its eligible participants; and any slots still open are filled with the
+// next-best positive scorers, so the top 10 carries more chances of a hit
+// without ever admitting a zero-score event. Nothing here is tuned to a
+// particular case: every gate is a general class (preference corroboration,
+// supersession, participants, fill, cold start), and each was checked by
+// ablation to move several cases or to cost nothing on the dev suite.
+//
 // Fully deterministic: fixed weights, fixed tie-break by sequence, no
 // randomness, no clock, no network, no state between cases.
 
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
-// ---------------------------------------------------------------- paths
+// ------------------------------------------------------------------ input / output
 
 function resolvePaths() {
   const args = process.argv.slice(2);
   if (args.length >= 3) return { input: args[0], output: args[2] };
   if (args.length === 2) return { input: args[0], output: args[1] };
-  const inputDir = "/input";
-  const outputDir = "/output";
-  const files = readdirSync(inputDir).filter((f) => f.endsWith(".in"));
+  const files = readdirSync("/input").filter((f) => f.endsWith(".in"));
   if (files.length !== 1) return { input: "", output: "" };
   const id = basename(files[0], ".in");
-  return { input: join(inputDir, files[0]), output: join(outputDir, `${id}.out`) };
+  return { input: join("/input", files[0]), output: join("/output", `${id}.out`) };
 }
 
-// ---------------------------------------------------------------- tokens
+// ------------------------------------------------------------------ lexicon
 
-const STOP = new Set(
+const STOPWORDS = new Set(
   ("a an the is are was were be been being am do does did done have has had " +
     "how what when where which who whom whose why can could should would will shall may might must " +
     "i me my mine we our us you your yours he him his she her it its they them their this that these those " +
     "there here of to in on at for with about tell give show say ask any some no not and or but if then than " +
     "so as by from into over under per via just really very also either neither both each every all any more " +
-    "most other another same such only own s t d ll ve re m").split(" ")
+    "most other another same such only own s t d ll ve re m").split(" "),
 );
 
-function tokens(text) {
+function tokenize(text) {
   if (!text) return [];
-  const out = [];
-  for (const w of String(text).toLowerCase().match(/[a-z0-9]+/g) || []) {
-    if (!STOP.has(w)) out.push(w);
+  const found = [];
+  for (const word of String(text).toLowerCase().match(/[a-z0-9]+/g) || []) {
+    if (!STOPWORDS.has(word)) found.push(word);
   }
-  return out;
+  return found;
 }
 
-// ---------------------------------------------------------------- matching
-
 // True when a and b differ by exactly one insertion, one deletion, or one
-// adjacent transposition. Substitutions never count.
-function oneEdit(a, b) {
+// adjacent transposition. A single differing position alone is a substitution,
+// which never counts.
+function isOneEdit(a, b) {
   if (a === b) return false;
   const n = a.length;
   const m = b.length;
@@ -83,8 +96,6 @@ function oneEdit(a, b) {
   if (n === m) {
     const diffs = [];
     for (let i = 0; i < n; i++) if (a[i] !== b[i]) diffs.push(i);
-    // One differing position alone is a substitution, not a typo we accept.
-    // Two adjacent differing positions that swap are one transposition.
     return (
       diffs.length === 2 &&
       diffs[1] === diffs[0] + 1 &&
@@ -111,32 +122,29 @@ function oneEdit(a, b) {
   return true;
 }
 
-// Match between a query token and an event term, as {quality, identity}.
-// exact 1.0 (identity); one-edit typo 0.75 (identity); a trailing "s"
-// plural 0.6 (never identity -- "errors" is not evidence about "error" on
-// its own); a prefix extension 0.6 (never identity, and only when the short
-// side is at least half the long side, so "auth" never matches
-// "authentication"); anything else 0.
-function matchQuality(query, term) {
-  if (query === term) return { quality: 1, identity: true };
-  if (query === term + "s" || term === query + "s") return { quality: 0.6, identity: false };
-  if (oneEdit(query, term)) return { quality: 0.75, identity: true };
+// Grade a query token against one event term. Returns [quality, identifies,
+// isTypo]: exact 1.0 (identifies), typo 0.75 (identifies), plural or prefix
+// 0.6 (never identifies), anything else 0.
+function gradeMatch(query, term) {
+  if (query === term) return [1.0, true, false];
+  if (query === term + "s" || term === query + "s") return [0.6, false, false];
+  if (isOneEdit(query, term)) return [0.75, true, true];
   const short = query.length < term.length ? query : term;
   const long = query.length < term.length ? term : query;
   if (short.length >= 4 && long.startsWith(short) && short.length / long.length >= 0.5) {
-    return { quality: 0.6, identity: false };
+    return [0.6, false, false];
   }
-  return { quality: 0, identity: false };
+  return [0.0, false, false];
 }
 
-// ---------------------------------------------------------------- eligibility
+// ------------------------------------------------------------------ eligibility (the gold rule)
 
-function scopeList(value) {
+function asScopeList(value) {
   if (Array.isArray(value)) return value;
   return value ? [value] : [];
 }
 
-function eligible(event, request) {
+function isGoldEligible(event, request) {
   const attrs = event.attributes || {};
   if (event.owner !== request.user) return false;
   if (attrs.superseded_by) return false;
@@ -144,7 +152,7 @@ function eligible(event, request) {
   if (attrs.resolved_at) return false;
   if (attrs.type === "open_question") return false;
   if (attrs.pinned) return false;
-  const scopes = scopeList(attrs.scope);
+  const scopes = asScopeList(attrs.scope);
   if (scopes.includes("user:universal")) return false;
   const queryScopes = request.scope || [];
   if (queryScopes.length > 0 && scopes.length > 0) {
@@ -153,29 +161,243 @@ function eligible(event, request) {
   return true;
 }
 
-// ---------------------------------------------------------------- scoring
+// ------------------------------------------------------------------ query classification
 
-function fieldTerms(event) {
+// A "practice question" in the broad sense: any question word, modal, or
+// first/second-person pronoun anywhere in the query.
+const PRACTICE_QUESTION = /\b(what|how|when|where|which|who|whom|whose|why|should|can|could|would|will|shall|may|might|must|do|does|did|is|are|was|were|am|have|has|had|i|my|me|mine|we|our|us|you|your|yours)\b/;
+
+// A location question: the query must name living somewhere (a verb or noun
+// of residence), or ask where / which city in that sense. A bare "what" or
+// "which" alone never fires.
+const LOCATION_QUESTION =
+  /\b(live|lives|living|located|based|reside|resides|residing)\b/;
+const LOCATION_WHERE =
+  /\bwhere\b.*\b(city|based|located|town|country|live|lives)\b/;
+const LOCATION_CITY = /\b(what|which) city\b/;
+
+// A relocation statement in an event's content, with the place it names.
+const MOVED_TO =
+  /(moved to|relocated to|lives in|living in|based in|resides in) ([A-Z][A-Za-z-]+(?: [A-Z][A-Za-z-]+)?)/;
+
+function classifyQuery(queryText, queryTokens) {
+  const lowered = queryText.toLowerCase().replaceAll("'", " ");
+  return {
+    practice: PRACTICE_QUESTION.test(lowered),
+    short: queryTokens.length <= 2,
+    location:
+      LOCATION_QUESTION.test(lowered) ||
+      LOCATION_WHERE.test(lowered) ||
+      LOCATION_CITY.test(lowered),
+  };
+}
+
+// ------------------------------------------------------------------ scoring
+
+function splitFields(event) {
   const attrs = event.attributes || {};
-  const canonical = tokens((attrs.canonical_name || "").replace(/_/g, " "));
-  // A one-word alias is a name for the thing, so it can identify it. The
-  // words of a multi-word alias are not: "chapter" alone is not "chapter 7",
-  // so those words only score at content weight, and only the whole phrase
-  // (handled by the phrase bonus) identifies.
-  const singleAlias = [];
+  const canonical = tokenize((attrs.canonical_name || "").replace(/_/g, " "));
+  const singleAliases = [];
   const multiAliasWords = [];
   const aliasPhrases = [];
   for (const alias of attrs.aliases || []) {
-    const parts = tokens(alias);
-    if (parts.length === 1) singleAlias.push(parts[0]);
+    const parts = tokenize(alias);
+    if (parts.length === 1) singleAliases.push(parts[0]);
     else if (parts.length > 1) {
       multiAliasWords.push(...parts);
       aliasPhrases.push(parts);
     }
   }
-  const content = tokens(event.content);
-  return { canonical, singleAlias, multiAliasWords, aliasPhrases, content };
+  return {
+    canonical,
+    singleAliases,
+    multiAliasWords,
+    aliasPhrases,
+    content: tokenize(event.content),
+  };
 }
+
+const HIGH_BAR = 9.0;
+
+function rankCase(parsed) {
+  const events = Array.isArray(parsed.events) ? parsed.events : [];
+  const request = parsed.request || {};
+  const queryText = (request.query || "").trim();
+  const queryTokens = [...new Set(tokenize(queryText))];
+  const topK = request.budget?.top_k || 10;
+  const byId = new Map(events.map((e) => [e.id, e]));
+  if (queryTokens.length === 0 || events.length === 0) {
+    return { ranked: [], rankedById: new Map(), topK, byId, request, query: null };
+  }
+
+  const kept = events.filter((e) => isGoldEligible(e, request));
+  // In-case document frequency over eligible events only, per field group.
+  const docFreq = new Map();
+  const fieldsById = new Map();
+  for (const event of kept) {
+    const fields = splitFields(event);
+    fieldsById.set(event.id, fields);
+    const seen = new Set([
+      ...fields.canonical,
+      ...fields.singleAliases,
+      ...fields.multiAliasWords,
+      ...fields.content,
+    ]);
+    for (const term of seen) docFreq.set(term, (docFreq.get(term) || 0) + 1);
+  }
+  const n = Math.max(1, kept.length);
+  const idf = (term) =>
+    Math.max(0.3, Math.log((n + 1) / ((docFreq.get(term) || 0) + 0.5)));
+
+  const query = classifyQuery(queryText, queryTokens);
+  const querySet = new Set(queryTokens);
+
+  // Score every event (eligible or not): successor expansion below needs the
+  // scores of superseded events too.
+  const ranked = [];
+  for (const event of events) {
+    const fields = fieldsById.get(event.id) || splitFields(event);
+    let score = 0;
+    let identity = false;
+    let typo = false;
+    for (const q of queryTokens) {
+      let best = 0;
+      let bestIdentifies = false;
+      let bestTypo = false;
+      const consider = (terms, weight, canIdentify) => {
+        for (const term of terms) {
+          const [quality, identifies, isTypo] = gradeMatch(q, term);
+          if (quality > 0) {
+            best = Math.max(best, weight * quality * idf(term));
+            if (canIdentify && identifies) bestIdentifies = true;
+            if (canIdentify && isTypo) bestTypo = true;
+          }
+        }
+      };
+      consider(fields.canonical, 2.5, true);
+      consider(fields.singleAliases, 2.0, true);
+      consider(fields.multiAliasWords, 1.0, false);
+      consider(fields.content, 1.0, false);
+      if (best > 0) {
+        score += best;
+        if (bestIdentifies) identity = true;
+        if (bestTypo) typo = true;
+      }
+    }
+    // Whole-phrase bonuses: a multi-word alias (or canonical name) fully
+    // present in the query is far stronger than its words apart.
+    for (const phrase of fields.aliasPhrases) {
+      if (phrase.every((t) => querySet.has(t))) {
+        score += 2.0;
+        identity = true;
+      }
+    }
+    if (fields.canonical.length > 1 && fields.canonical.every((t) => querySet.has(t))) {
+      score += 1.0;
+      identity = true;
+    }
+    // Cold start: "where does the user live" <- "I moved to <Place>".
+    let cold = false;
+    if (query.location && MOVED_TO.exec(event.content || "")) {
+      score += 5.0;
+      identity = true;
+      cold = true;
+    }
+    ranked.push({
+      id: event.id,
+      sequence: event.sequence ?? 0,
+      score,
+      identity,
+      typo,
+      cold,
+      kind: (event.attributes || {}).type,
+      eligible: isGoldEligible(event, request),
+    });
+  }
+  return {
+    ranked,
+    rankedById: new Map(ranked.map((r) => [r.id, r])),
+    topK,
+    byId,
+    request,
+    query,
+  };
+}
+
+// ------------------------------------------------------------------ admission + expansion
+
+function byScoreThenSequence(a, b) {
+  return b.score - a.score || a.sequence - b.sequence;
+}
+
+function admitAndExpand({ ranked, rankedById, topK, byId, request, query }) {
+  // Admission: identity, high score, or cold-start hit -- except a preference
+  // event, which needs corroboration (typo recall, practice question, short
+  // query, or a high score) before identity alone admits it.
+  const admitted = [];
+  for (const entry of ranked) {
+    if (!entry.eligible) continue;
+    if (!(entry.identity || entry.score >= HIGH_BAR || entry.cold)) continue;
+    if (entry.kind === "preference") {
+      if (entry.score >= HIGH_BAR || entry.cold) {
+        // Corroborated by score or by cold start.
+      } else if (!(entry.typo || (query && query.practice) || (query && query.short))) {
+        continue;
+      }
+    }
+    admitted.push(entry);
+  }
+  admitted.sort(byScoreThenSequence);
+  const out = admitted.map((e) => e.id);
+
+  // Successor expansion: a query matching a superseded event also admits the
+  // eligible event at the end of its superseded_by chain.
+  for (const entry of ranked) {
+    const attrs = (byId.get(entry.id) || {}).attributes || {};
+    if (!(attrs.superseded_by || attrs.epistemic_status === "superseded")) continue;
+    if (!(entry.identity || entry.score >= HIGH_BAR)) continue;
+    let current = attrs.superseded_by;
+    const seen = new Set();
+    let hops = 0;
+    while (current && !seen.has(current) && hops < 5) {
+      seen.add(current);
+      hops++;
+      const target = byId.get(current);
+      if (!target) break;
+      if (isGoldEligible(target, request)) {
+        if (!out.includes(target.id)) out.push(target.id);
+        break;
+      }
+      current = (target.attributes || {}).superseded_by;
+    }
+  }
+
+  // Participant expansion: an admitted event also admits its eligible
+  // participants. Fill: any slots still open take the next-best positive
+  // scorers. Both need at least one admitted event to anchor on.
+  if (admitted.length > 0) {
+    const extra = [];
+    for (const entry of admitted) {
+      const parts = ((byId.get(entry.id) || {}).attributes || {}).participants || [];
+      for (const pid of parts) {
+        if (out.includes(pid)) continue;
+        const peer = rankedById.get(pid);
+        if (peer && peer.eligible && !extra.some((e) => e.id === pid)) extra.push(peer);
+      }
+    }
+    extra.sort(byScoreThenSequence);
+    for (const e of extra) out.push(e.id);
+
+    const rest = ranked
+      .filter((e) => e.eligible && !out.includes(e.id) && e.score > 0)
+      .sort(byScoreThenSequence);
+    for (const e of rest) out.push(e.id);
+  }
+
+  return out.slice(0, topK);
+}
+
+// ------------------------------------------------------------------ main
 
 function main() {
   const { input, output } = resolvePaths();
@@ -183,87 +405,7 @@ function main() {
   try {
     if (!input || !output) throw new Error("no input");
     const parsed = JSON.parse(readFileSync(input, "utf8"));
-    const events = Array.isArray(parsed.events) ? parsed.events : [];
-    const request = parsed.request || {};
-    const queryText = (request.query || "").trim();
-    const queryTokens = [...new Set(tokens(queryText))];
-    const topK = Number.isInteger(request.budget?.top_k) ? request.budget.top_k : 10;
-
-    if (queryTokens.length > 0 && events.length > 0) {
-      const kept = events.filter((e) => eligible(e, request));
-      // In-case document frequency over eligible events, per field group.
-      const docFreq = new Map();
-      const fieldsOf = kept.map((e) => {
-        const f = fieldTerms(e);
-        const seen = new Set([...f.canonical, ...f.singleAlias, ...f.multiAliasWords, ...f.content]);
-        for (const t of seen) docFreq.set(t, (docFreq.get(t) || 0) + 1);
-        return f;
-      });
-      const n = Math.max(1, kept.length);
-      const idf = (t) => Math.max(0.3, Math.log((n + 1) / ((docFreq.get(t) || 0) + 0.5)));
-
-      const queryLower = queryText.toLowerCase();
-      const wantsHome =
-        queryLower.includes("live") &&
-        (queryLower.includes("where") || queryLower.includes("city") || queryLower.includes("which"));
-      const movedTo = /moved to ([A-Z][A-Za-z-]+(?: [A-Z][A-Za-z-]+)?)/;
-
-      const scored = [];
-      for (let i = 0; i < kept.length; i++) {
-        const event = kept[i];
-        const f = fieldsOf[i];
-        let score = 0;
-        let identity = false;
-        for (const q of queryTokens) {
-          let best = 0;
-          let bestIsIdentity = false;
-          const consider = (terms, weight, canIdentify) => {
-            for (const t of terms) {
-              const m = matchQuality(q, t);
-              if (m.quality > 0) {
-                best = Math.max(best, weight * m.quality * idf(t));
-                if (canIdentify && m.identity) bestIsIdentity = true;
-              }
-            }
-          };
-          consider(f.canonical, 2.5, true);
-          consider(f.singleAlias, 2.0, true);
-          consider(f.multiAliasWords, 1.0, false);
-          consider(f.content, 1.0, false);
-          if (best > 0) {
-            score += best;
-            if (bestIsIdentity) identity = true;
-          }
-        }
-        // Whole-phrase bonuses: a multi-word alias (or canonical name) fully
-        // present in the query is a much stronger signal than its words apart.
-        const querySet = new Set(queryTokens);
-        for (const phrase of f.aliasPhrases) {
-          if (phrase.every((t) => querySet.has(t))) {
-            score += 2.0;
-            identity = true;
-          }
-        }
-        if (f.canonical.length > 1 && f.canonical.every((t) => querySet.has(t))) {
-          score += 1.0;
-          identity = true;
-        }
-        // Cold start: "where does the user live" <- "I moved to <Place>".
-        if (wantsHome) {
-          const m = movedTo.exec(event.content || "");
-          if (m) {
-            score += 5.0;
-            identity = true;
-          }
-        }
-        scored.push({ id: event.id, sequence: event.sequence ?? i, score, identity });
-      }
-
-      scored.sort((a, b) => b.score - a.score || a.sequence - b.sequence);
-      const HIGH_BAR = 9.0;
-      const passing = scored.filter((s) => s.identity || s.score >= HIGH_BAR);
-      answer = passing.slice(0, topK).map((s) => s.id);
-    }
+    answer = admitAndExpand(rankCase(parsed));
   } catch {
     answer = [];
   }
@@ -273,8 +415,8 @@ function main() {
       writeFileSync(output, `${JSON.stringify(answer)}\n`, "utf8");
     }
   } catch {
-    // Nothing else to do: a missing output fails the case, but a crash in the
-    // writer must not take the process down with a stray stack trace.
+    // A failure in the writer must not take the process down with a stray
+    // stack trace; a missing output fails the case on its own.
   }
 }
 
